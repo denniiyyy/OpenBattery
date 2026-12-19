@@ -1,0 +1,10 @@
+build/
+bin/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.bmp
+*.png
+.vs/
+CMakeUserPresets.json
