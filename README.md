@@ -18,9 +18,11 @@ Built in pure **C++20 / Win32 / C++/WinRT** with zero external runtime dependenc
 - **Built-in Autostart Toggle:** Right-click the tray icon → **Start with Windows** to enable or remove startup cleanly.
 - **Game-Friendly & Lightweight:** Runs at `BelowNormal` priority with Windows 11 Efficiency Mode (EcoQoS), adaptive polling intervals (30 s / 90 s / 5 min), and zero idle disk writes.
 
-## Usage
+## Download & Usage
 
-1. Run `bin\OpenBattery.exe` (single-instance; runs silently in the system tray).
+Download the latest `OpenBattery.exe` from [**Releases**](https://github.com/denniiyyy/OpenBattery/releases/latest), or build it from source below.
+
+1. Run `OpenBattery.exe` (single-instance; runs silently in the system tray).
 2. **Left-click** the tray icon to open the battery flyout.
 3. **Right-click** the tray icon for:
    - **Refresh now**
