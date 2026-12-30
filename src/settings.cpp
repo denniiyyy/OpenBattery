@@ -13,6 +13,17 @@ static std::wstring IniPath() {
 
 Settings& Cfg() { static Settings s; return s; }
 
+static bool IsSystemDarkMode() {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &cb) == ERROR_SUCCESS) {
+        return val == 0;
+    }
+    return true;
+}
+
 void LoadSettings() {
     auto& c = Cfg();
     wchar_t buf[64];
@@ -23,7 +34,8 @@ void LoadSettings() {
     };
     c.poll_seconds = _wtoi(get(L"poll_seconds", L"0"));  // 0 = adaptive
     c.warn_percent = _wtoi(get(L"warn_percent", L"20"));
-    c.dark_mode = _wtoi(get(L"dark_mode", L"2")) != 0; // 0 light, 1 dark, 2 system(->resolve at load)
+    int dm = _wtoi(get(L"dark_mode", L"2"));             // 0 light, 1 dark, 2 system
+    c.dark_mode = (dm == 2) ? IsSystemDarkMode() : (dm != 0);
     c.alert_sound = _wtoi(get(L"alert_sound", L"0")) != 0;
     c.debug_log = _wtoi(get(L"debug_log", L"0")) != 0;
     if (c.poll_seconds > 0 && c.poll_seconds < 5) c.poll_seconds = 5; // clamp manual only
@@ -44,16 +56,22 @@ void SaveSettings() {
     set(L"debug_log", c.debug_log ? 1 : 0);
 }
 
-// persist the mouse's last known level so it survives an app restart
-void SaveLastLevel(int pct) {
+// persist the mouse's last known level per source so it survives an app restart
+void SaveLastLevel(const std::wstring& source, int pct) {
     auto path = IniPath();
+    std::wstring key = L"last_level_" + source;
     wchar_t b[16]; _itow_s(pct, b, 10);
-    WritePrivateProfileStringW(L"battery", L"last_level", b, path.c_str());
+    WritePrivateProfileStringW(L"battery", key.c_str(), b, path.c_str());
 }
 
-int LoadLastLevel() {
+int LoadLastLevel(const std::wstring& source) {
     auto path = IniPath();
-    return GetPrivateProfileIntW(L"battery", L"last_level", -1, path.c_str());
+    std::wstring key = L"last_level_" + source;
+    int val = GetPrivateProfileIntW(L"battery", key.c_str(), -1, path.c_str());
+    if (val < 0 && source == L"pulse-elite") {
+        val = GetPrivateProfileIntW(L"battery", L"last_level", -1, path.c_str());
+    }
+    return val;
 }
 
 static constexpr const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";

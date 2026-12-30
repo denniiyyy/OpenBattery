@@ -7,6 +7,7 @@
 #include <chrono>
 #include "store.h"
 #include "sinowealth.h"
+#include "ajazz.h"
 #include "tray.h"
 #include "flyout.h"
 #include <cstdio>
@@ -60,7 +61,8 @@ static HWND g_msgWnd = nullptr;
 static HWND g_taskbarTray = nullptr; // tray area window for flyout anchoring
 static HANDLE g_wakeEvent = nullptr; // wakes PollWorker for manual refresh / clean exit
 static std::atomic<bool> g_stop{false};
-static std::atomic<int> g_lastSavedPct{-1};
+static std::atomic<int> g_lastSavedPulse{-1};
+static std::atomic<int> g_lastSavedAjazz{-1};
 
 // ---- poll worker ----
 // Adaptive interval (polling costs nothing on the mouse side — the dongle
@@ -85,71 +87,128 @@ static void PollWorker() {
     bool firstPoll = true;
     int tier = 2;          // start fast until first reading lands
     unsigned unknownStreak = 0;
-    bool wasDisconnected = false;
-    unsigned okStreak = 0;
+    bool pulseWasDisconnected = false;
+    unsigned pulseOkStreak = 0;
+    bool seenPulse = false;
+    bool seenAjazz = false;
+    Store().ForEachMutable([&](DeviceBattery& e) {
+        if (e.source == L"pulse-elite") seenPulse = true;
+        if (e.source == L"aj139-v2-mc") seenAjazz = true;
+    });
     while (!g_stop.load()) {
-        // mouse (SINOWEALTH receiver)
-        auto pct = sinowealth::Poll();
-        if (firstPoll && !pct && !g_stop.load()) {
+        std::optional<int> bestMousePct;
+
+        // Tecware Pulse Elite (SINOWEALTH receiver)
+        auto pulse = sinowealth::PollWithStatus();
+        if (firstPoll && pulse.status == sinowealth::PollStatus::Disconnected && !g_stop.load()) {
             // brief retry on cold launch in case the receiver cache is still settling
             WaitForSingleObject(g_wakeEvent, 500);
             if (g_stop.load()) break;
-            pct = sinowealth::Poll();
+            pulse = sinowealth::PollWithStatus();
         }
-        DebugLog("mouse poll: %s", pct ? std::to_string(*pct).c_str() : "null");
-        // the receiver's presence flag lags the real power state by 1-2 minutes
-        // and re-asserts "present + cached level" after power-off (observed:
-        // null then 72% one cycle later while the mouse was still off). After a
-        // disconnect, require successful reads on TWO CONSECUTIVE poll cycles
-        // before trusting the link again — a sub-second recheck cannot defeat
-        // a minutes-long lag window.
-        if (!pct) {
-            wasDisconnected = true;
-            okStreak = 0;
-        } else if (wasDisconnected) {
-            if (++okStreak < 2) {
-                DebugLog("reconnect candidate (%u/2) — staying disconnected", okStreak);
-                pct = std::nullopt;
+        if (pulse.status != sinowealth::PollStatus::NotPresent || seenPulse) {
+            std::optional<int> pct = (pulse.status == sinowealth::PollStatus::Ok)
+                ? std::optional<int>(pulse.percent)
+                : std::nullopt;
+            DebugLog("pulse-elite poll: %s", pct ? std::to_string(*pct).c_str() : "null");
+            // the receiver's presence flag lags the real power state by 1-2 minutes
+            // and re-asserts "present + cached level" after power-off (observed:
+            // null then 72% one cycle later while the mouse was still off). After a
+            // disconnect, require successful reads on TWO CONSECUTIVE poll cycles
+            // before trusting the link again — a sub-second recheck cannot defeat
+            // a minutes-long lag window.
+            if (!pct) {
+                pulseWasDisconnected = true;
+                pulseOkStreak = 0;
+            } else if (pulseWasDisconnected) {
+                if (++pulseOkStreak < 2) {
+                    DebugLog("pulse-elite reconnect candidate (%u/2) — staying disconnected", pulseOkStreak);
+                    pct = std::nullopt;
+                } else {
+                    DebugLog("pulse-elite reconnect confirmed (%u consecutive cycles)", pulseOkStreak);
+                    pulseWasDisconnected = false;
+                    pulseOkStreak = 0;
+                }
+            }
+            if (pct) {
+                seenPulse = true;
+                DeviceBattery d;
+                d.name = L"Pulse Elite";
+                d.source = L"pulse-elite";
+                d.percent = pct;
+                d.connected = true;
+                FILETIME ft; GetSystemTimeAsFileTime(&ft);
+                d.last_seen = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+                Store().Set(d);
+                // only write settings.ini when the percentage actually changes
+                if (*pct != g_lastSavedPulse.load()) {
+                    g_lastSavedPulse.store(*pct);
+                    SaveLastLevel(L"pulse-elite", *pct);
+                }
+                if (!bestMousePct || *pct < *bestMousePct) bestMousePct = *pct;
             } else {
-                DebugLog("reconnect confirmed (%u consecutive cycles)", okStreak);
-                wasDisconnected = false;
-                okStreak = 0;
+                // keep the last-known level; the flyout shows it as "last known"
+                // while the mouse sleeps. Only mark the link down.
+                DeviceBattery d;
+                d.name = L"Pulse Elite";
+                d.source = L"pulse-elite";
+                d.connected = false;
+                Store().ForEachMutable([&](DeviceBattery& e) {
+                    if (e.source == d.source) { d.percent = e.percent; d.last_seen = e.last_seen; }
+                });
+                Store().Set(d);
             }
         }
-        if (pct) {
-            DeviceBattery d;
-            d.name = L"Pulse Elite";
-            d.source = L"pulse-elite";
-            d.percent = pct;
-            d.connected = true;
-            FILETIME ft; GetSystemTimeAsFileTime(&ft);
-            d.last_seen = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-            Store().Set(d);
-            // only write settings.ini when the percentage actually changes
-            if (*pct != g_lastSavedPct.load()) {
-                g_lastSavedPct.store(*pct);
-                SaveLastLevel(*pct);
+
+        // Ajazz AJ139 V2 MC (USB wired or 2.4G dongle)
+        auto aj = ajazz::PollWithStatus();
+        if (firstPoll && aj.status == ajazz::PollStatus::Disconnected && !g_stop.load()) {
+            WaitForSingleObject(g_wakeEvent, 500);
+            if (g_stop.load()) break;
+            aj = ajazz::PollWithStatus();
+        }
+        if (aj.status != ajazz::PollStatus::NotPresent || seenAjazz) {
+            if (aj.status == ajazz::PollStatus::Ok) {
+                const auto& reading = aj.reading;
+                DebugLog("aj139-v2-mc poll: %d%% (charging=%d)",
+                         reading.percent, reading.charging ? 1 : 0);
+                seenAjazz = true;
+                DeviceBattery d;
+                d.name = L"AJ139 V2 MC";
+                d.source = L"aj139-v2-mc";
+                d.percent = reading.percent;
+                d.charging = reading.charging;
+                d.connected = true;
+                FILETIME ft; GetSystemTimeAsFileTime(&ft);
+                d.last_seen = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+                Store().Set(d);
+                if (reading.percent != g_lastSavedAjazz.load()) {
+                    g_lastSavedAjazz.store(reading.percent);
+                    SaveLastLevel(L"aj139-v2-mc", reading.percent);
+                }
+                if (!bestMousePct || reading.percent < *bestMousePct)
+                    bestMousePct = reading.percent;
+            } else {
+                DebugLog("aj139-v2-mc poll: null");
+                DeviceBattery d;
+                d.name = L"AJ139 V2 MC";
+                d.source = L"aj139-v2-mc";
+                d.connected = false;
+                d.charging = false;
+                Store().ForEachMutable([&](DeviceBattery& e) {
+                    if (e.source == d.source) { d.percent = e.percent; d.last_seen = e.last_seen; }
+                });
+                Store().Set(d);
             }
-        } else {
-            // keep the last-known level; the flyout shows it as "last known"
-            // while the mouse sleeps. Only mark the link down.
-            DeviceBattery d;
-            d.name = L"Pulse Elite";
-            d.source = L"pulse-elite";
-            d.connected = false;
-            Store().ForEachMutable([&](DeviceBattery& e) {
-                if (e.source == d.source) { d.percent = e.percent; d.last_seen = e.last_seen; }
-            });
-            Store().Set(d);
         }
 
         // bluetooth devices
         try { PollBluetoothDevices(); } catch (...) {}
 
-        if (firstPoll && !pct) {
-            DebugLog("startup: mouse not detected / disconnected");
+        if (firstPoll && !bestMousePct) {
+            DebugLog("startup: no supported wireless mouse detected / disconnected");
             tray::ShowBalloon(L"Mouse not detected",
-                              L"Pulse Elite mouse is not detected or disconnected.",
+                              L"No supported wireless mouse detected or mouse is disconnected.",
                               NIIF_INFO);
         }
 
@@ -158,7 +217,8 @@ static void PollWorker() {
         if (low && *low <= Cfg().warn_percent && !alerted) {
             alerted = true;
             Store().ForEachMutable([](DeviceBattery& d) {
-                if (d.percent && *d.percent <= Cfg().warn_percent) d.alert_sent = true;
+                if (d.percent && d.connected && !d.charging && *d.percent <= Cfg().warn_percent)
+                    d.alert_sent = true;
             });
             wchar_t msg[256];
             wsprintfW(msg, L"Battery is at %d%% — time to charge.", *low);
@@ -175,11 +235,11 @@ static void PollWorker() {
             // trim startup pages once after initial poll completes
             SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         }
-        if (pct) unknownStreak = 0;
-        else     ++unknownStreak;
+        if (bestMousePct) unknownStreak = 0;
+        else              ++unknownStreak;
         int interval = Cfg().poll_seconds > 0
             ? Cfg().poll_seconds
-            : AdaptiveInterval(pct, tier, unknownStreak);
+            : AdaptiveInterval(bestMousePct, tier, unknownStreak);
         tier = interval >= 300 ? 0 : interval >= 90 ? 1 : 2;
         DebugLog("next poll in %ds (tier=%d%s)", interval, tier,
                  unknownStreak ? ", disconnected" : "");
@@ -198,8 +258,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case tray::WM_UPDATEICON:
         tray::UpdateIcon();
-        if (flyout::g_hwnd && IsWindowVisible(flyout::g_hwnd))
-            InvalidateRect(flyout::g_hwnd, nullptr, TRUE);
+        flyout::ResizeIfVisible();
         return 0;
     case WM_COMMAND:
         if (w == tray::IDM_EXIT) {
@@ -265,18 +324,22 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     LoadSettings();
-    // seed the store with the persisted last-known level so the flyout has
-    // something to show before the first poll lands (mouse asleep at launch)
-    if (int last = LoadLastLevel(); last > 0) {
-        g_lastSavedPct.store(last);
-        DeviceBattery d;
-        d.name = L"Pulse Elite";
-        d.source = L"pulse-elite";
-        d.percent = last;
-        d.connected = false;
-        Store().Set(d);
-    }
-    DebugLog("OpenBattery started (Pulse Elite), poll=%s warn=%d%%",
+    // seed the store with persisted last-known levels for connected receivers so
+    // the flyout has something to show before the first poll lands (mouse asleep at launch)
+    auto seedLast = [](const wchar_t* name, const wchar_t* source, std::atomic<int>& cache) {
+        if (int last = LoadLastLevel(source); last > 0) {
+            cache.store(last);
+            DeviceBattery d;
+            d.name = name;
+            d.source = source;
+            d.percent = last;
+            d.connected = false;
+            Store().Set(d);
+        }
+    };
+    if (sinowealth::IsPresent()) seedLast(L"Pulse Elite", L"pulse-elite", g_lastSavedPulse);
+    if (ajazz::IsPresent())      seedLast(L"AJ139 V2 MC", L"aj139-v2-mc", g_lastSavedAjazz);
+    DebugLog("OpenBattery started, poll=%s warn=%d%%",
              Cfg().poll_seconds > 0 ? std::to_string(Cfg().poll_seconds).c_str() : "adaptive",
              Cfg().warn_percent);
 

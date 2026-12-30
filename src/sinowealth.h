@@ -7,11 +7,23 @@
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
+#include <cwctype>
 #include <string>
 #include <vector>
 #include <optional>
 
 namespace sinowealth {
+
+enum class PollStatus {
+    NotPresent,
+    Disconnected,
+    Ok,
+};
+
+struct PollResult {
+    PollStatus status = PollStatus::NotPresent;
+    int percent = 0;
+};
 
 struct Handle {
     HANDLE dev = nullptr;
@@ -22,7 +34,8 @@ struct Handle {
     }
 };
 
-// implementations first, then the cached poll entry point
+// implementations first, then the cached poll entry points
+inline PollResult PollWithStatus();
 inline std::optional<int> Poll();
 
 // ---- implementation ----
@@ -33,33 +46,26 @@ inline bool OpenChannel(Handle& h) {
                                         DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (set == INVALID_HANDLE_VALUE) return false;
 
-    struct SP_DID { DWORD cbSize; GUID ifc; DWORD flags; ULONG_PTR res; };
-    struct SPIDD { DWORD cbSize; wchar_t path[260]; };
-
     bool found = false;
     for (DWORD i = 0; !found; ++i) {
-        SP_DID did{};
+        SP_DEVICE_INTERFACE_DATA did{};
         did.cbSize = sizeof(did);
-        if (!SetupDiEnumDeviceInterfaces(set, nullptr, &hidGuid, i,
-                                         reinterpret_cast<SP_DEVICE_INTERFACE_DATA*>(&did)))
+        if (!SetupDiEnumDeviceInterfaces(set, nullptr, &hidGuid, i, &did))
             break;
         DWORD need = 0;
-        SetupDiGetDeviceInterfaceDetailW(set,
-            reinterpret_cast<SP_DEVICE_INTERFACE_DATA*>(&did), nullptr, 0, &need, nullptr);
-        if (need < 8) continue;
+        SetupDiGetDeviceInterfaceDetailW(set, &did, nullptr, 0, &need, nullptr);
+        if (need < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
         std::vector<BYTE> buf(need);
-        auto* d = reinterpret_cast<SPIDD*>(buf.data());
-        d->cbSize = 8;   // required: DWORD + one wchar of the path buffer
-        if (!SetupDiGetDeviceInterfaceDetailW(set,
-                reinterpret_cast<SP_DEVICE_INTERFACE_DATA*>(&did),
-                reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(d), need, nullptr, nullptr))
+        auto* d = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+        d->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &did, d, need, nullptr, nullptr))
             continue;
 
-        std::wstring low = d->path;
-        for (auto& c : low) c = (wchar_t)tolower(c);
+        std::wstring low = d->DevicePath;
+        for (auto& c : low) c = static_cast<wchar_t>(std::towlower(c));
         if (low.find(L"vid_258a&pid_002f") == std::wstring::npos) continue;
 
-        HANDLE dev = CreateFileW(d->path, GENERIC_READ | GENERIC_WRITE, 3,
+        HANDLE dev = CreateFileW(d->DevicePath, GENERIC_READ | GENERIC_WRITE, 3,
                                  nullptr, OPEN_EXISTING, 0, nullptr);
         if (dev == INVALID_HANDLE_VALUE) continue;
 
@@ -78,6 +84,11 @@ inline bool OpenChannel(Handle& h) {
     }
     SetupDiDestroyDeviceInfoList(set);
     return found;
+}
+
+inline bool IsPresent() {
+    Handle h;
+    return OpenChannel(h);
 }
 
 inline std::optional<int> ReadBattery(HANDLE dev) {
@@ -103,14 +114,25 @@ inline std::optional<int> ReadBattery(HANDLE dev) {
     return pct;
 }
 
-inline std::optional<int> Poll() {
+inline PollResult PollWithStatus() {
     static Handle cached;
-    if (!cached.dev) {
-        if (!OpenChannel(cached)) return std::nullopt;
+    if (cached.dev) {
+        if (auto pct = ReadBattery(cached.dev))
+            return {PollStatus::Ok, *pct};
+        cached.Close();
     }
-    auto pct = ReadBattery(cached.dev);
-    if (!pct) cached.Close();   // device may have moved ports — reopen next cycle
-    return pct;
+    if (!OpenChannel(cached))
+        return {PollStatus::NotPresent, 0};
+    if (auto pct = ReadBattery(cached.dev))
+        return {PollStatus::Ok, *pct};
+    cached.Close();   // device may have moved ports — reopen next cycle
+    return {PollStatus::Disconnected, 0};
+}
+
+inline std::optional<int> Poll() {
+    auto res = PollWithStatus();
+    if (res.status == PollStatus::Ok) return res.percent;
+    return std::nullopt;
 }
 
 } // namespace sinowealth

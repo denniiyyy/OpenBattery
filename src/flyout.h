@@ -19,6 +19,7 @@ inline int g_rowH = ROW_H;      // scaled row height
 inline int g_width = WIDTH;     // scaled width
 
 inline int D(int v) { return (int)(v * g_dpiScale + 0.5f); }
+inline int CalcHeight(int rows) { return D(44) + max(1, rows) * g_rowH + D(12); }
 
 inline bool IsDark() { return Cfg().dark_mode; }
 
@@ -64,9 +65,7 @@ inline void Create(HINSTANCE hi) {
 
 inline void ShowNearTray(HWND trayWnd) {
     auto devs = Store().Snapshot();
-    int rows = (int)devs.size();
-    if (rows == 0) rows = 1;
-    int height = D(44) + rows * g_rowH + D(12);
+    int height = CalcHeight((int)devs.size());
     int width = g_width;
 
     RECT tr{};
@@ -88,6 +87,21 @@ inline void ShowNearTray(HWND trayWnd) {
                  SWP_SHOWWINDOW);
     // take focus so a click outside arrives as WM_ACTIVATE(deactivate) -> auto-hide
     SetForegroundWindow(g_hwnd);
+}
+
+inline void ResizeIfVisible() {
+    if (!g_hwnd || !IsWindowVisible(g_hwnd)) return;
+    RECT wr{};
+    GetWindowRect(g_hwnd, &wr);
+    int newH = CalcHeight((int)Store().Snapshot().size());
+    if (wr.bottom - wr.top != newH) {
+        HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(mon, &mi);
+        int newY = max<int>(mi.rcWork.top + 8, wr.bottom - newH);
+        SetWindowPos(g_hwnd, HWND_TOPMOST, wr.left, newY, g_width, newH, SWP_NOACTIVATE);
+    }
+    InvalidateRect(g_hwnd, nullptr, TRUE);
 }
 
 inline void Hide() {
@@ -133,18 +147,18 @@ inline void Paint(HWND h) {
     if (devs.empty()) {
         SetTextColor(mem, SubFg());
         RECT e{D(16), y + D(8), W - D(16), y + g_rowH};
-        DrawTextW(mem, L"Waiting for Pulse Elite…", -1, &e,
+        DrawTextW(mem, L"Waiting for devices…", -1, &e,
                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += g_rowH;
     }
     for (auto& d : devs) {
         // name
-        RECT rname{D(16), y + D(6), W - D(70), y + D(26)};
+        RECT rname{D(16), y + D(6), W - D(114), y + D(26)};
         SetTextColor(mem, Fg());
         DrawTextW(mem, d.name.c_str(), -1, &rname,
                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         // percent text — or "Disconnected" when the device is offline
-        RECT rpct{W - D(80), y + D(6), W - D(16), y + D(26)};
+        RECT rpct{W - D(108), y + D(6), W - D(16), y + D(26)};
         if (!d.connected) {
             if (d.percent) {
                 // sleeping: show the last known level, marked with a small
@@ -158,11 +172,9 @@ inline void Paint(HWND h) {
                 DrawTextW(mem, L"Disconnected", -1, &rpct, DT_RIGHT | DT_SINGLELINE);
             }
         } else {
-            wchar_t pct[16];
-            if (d.percent) wsprintfW(pct, L"%d%%", *d.percent);
+            wchar_t pct[32];
+            if (d.percent) wsprintfW(pct, d.charging ? L"%d%% ⚡" : L"%d%%", *d.percent);
             else lstrcpyW(pct, L"—");
-            wchar_t pctc[24];
-            if (d.charging) { lstrcpyW(pctc, pct); lstrcatW(pctc, L" ⚡"); lstrcpyW(pct, pctc); }
             SetTextColor(mem, d.percent ? Fg() : SubFg());
             DrawTextW(mem, pct, -1, &rpct, DT_RIGHT | DT_SINGLELINE);
         }
@@ -219,7 +231,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         auto* sugg = (RECT*)l;
         Rescale(h);
         SetWindowPos(h, nullptr, sugg->left, sugg->top,
-                     g_width, D(44) + D(ROW_H) + D(12),
+                     g_width, CalcHeight((int)Store().Snapshot().size()),
                      SWP_NOZORDER | SWP_NOACTIVATE);
         InvalidateRect(h, nullptr, TRUE);
         return 0;

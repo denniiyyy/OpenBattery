@@ -32,12 +32,12 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         return devs_;
     }
-    // lowest non-null level among enabled devices, nullopt if none known
+    // lowest non-null level among connected, non-charging devices, nullopt if none
     std::optional<int> Lowest() const {
         std::lock_guard<std::mutex> lk(m_);
         std::optional<int> low;
         for (auto& d : devs_) {
-            if (!d.percent || !d.connected) continue;
+            if (!d.percent || !d.connected || d.charging) continue;
             if (!low || *d.percent < *low) low = *d.percent;
         }
         return low;
@@ -76,9 +76,9 @@ struct Settings {
 Settings& Cfg();
 void LoadSettings();
 void SaveSettings();
-// last-known mouse level, persisted across restarts (see settings.cpp)
-void SaveLastLevel(int pct);
-int LoadLastLevel();
+// last-known mouse level, persisted per source across restarts (see settings.cpp)
+void SaveLastLevel(const std::wstring& source, int pct);
+int LoadLastLevel(const std::wstring& source);
 // Windows login autostart (HKCU\...\Run\OpenBattery)
 bool IsAutostartEnabled();
 bool SetAutostart(bool enable);

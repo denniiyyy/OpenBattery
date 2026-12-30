@@ -26,13 +26,14 @@ void PollBluetoothDevices() {
         auto devs = DeviceInformation::FindAllAsync(query, props).get();
         std::vector<std::wstring> seen;
         for (const auto& di : devs) {
+            auto lvl = di.Properties().Lookup(L"System.Devices.AepBattery_Level");
+            int v = lvl ? winrt::unbox_value_or<int>(lvl, -1) : -1;
+            if (v < 0 || v > 100) continue;
             DeviceBattery d;
             d.name = di.Name().empty() ? L"Bluetooth device" : std::wstring(di.Name());
             d.source = L"bluetooth";
             d.connected = true;
-            auto lvl = di.Properties().Lookup(L"System.Devices.AepBattery_Level");
-            int v = lvl ? winrt::unbox_value_or<int>(lvl, -1) : -1;
-            if (v >= 0) d.percent = v;
+            d.percent = v;
             seen.push_back(d.name);
             Store().Set(d);
         }
